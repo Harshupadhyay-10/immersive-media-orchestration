@@ -1,44 +1,39 @@
 """
-IMX Dashboard Server
-====================
-Run this alongside imx_worker.py.
-It reads imx_audit.log in real-time and broadcasts
-events to the browser dashboard via WebSocket.
-
-Install: pip install websockets watchdog
-Run:     python imx_dashboard_server.py
-Then open: imx_dashboard.html in your browser
+IMX Dashboard Server — SSE Edition
+Reads execution_audit.log and streams full state to the React dashboard.
+Run: python imx_dashboard_server.py
 """
 
-import asyncio
-import json
-import os
-import time
-import re
-import threading
-import websockets
+import asyncio, json, os, re
 from datetime import datetime
+from aiohttp import web
 
-LOG_FILE  = "execution_audit.log"
-WS_PORT   = 8765
-clients   = set()
+PORT     = 8765
+LOG_FILE = "execution_audit.log"
+clients  = set()
 
-#  State that the dashboard tracks 
+DEVICE_NAME_MAP = {
+    "vr headset":           "vr_headset",
+    "mobile companion":     "mobile_companion",
+    "haptic suit":          "haptic_suit",
+    "spatial audio system": "spatial_audio",
+    "ambient led display":  "ambient_display",
+}
+
 state = {
     "devices": {
-        "vr_headset":        {"name": "VR Headset",          "color": "#7AB8F5", "status": "WAITING", "latency": 0,  "target": 20},
-        "mobile_companion":  {"name": "Mobile Companion",    "color": "#00C896", "status": "WAITING", "latency": 0,  "target": 50},
-        "haptic_suit":       {"name": "Haptic Suit",         "color": "#F5A623", "status": "WAITING", "latency": 0,  "target": 30},
-        "spatial_audio":     {"name": "Spatial Audio",       "color": "#F5908F", "status": "WAITING", "latency": 0,  "target": 10},
-        "ambient_display":   {"name": "Ambient Display",     "color": "#5DE88A", "status": "WAITING", "latency": 0,  "target": 100},
+        "vr_headset":       {"name": "VR Headset",      "color": "#7AB8F5", "status": "WAITING", "latency": 0, "target": 20},
+        "mobile_companion": {"name": "Mobile Companion", "color": "#00C896", "status": "WAITING", "latency": 0, "target": 50},
+        "haptic_suit":      {"name": "Haptic Suit",      "color": "#F5A623", "status": "WAITING", "latency": 0, "target": 30},
+        "spatial_audio":    {"name": "Spatial Audio",    "color": "#F5908F", "status": "WAITING", "latency": 0, "target": 10},
+        "ambient_display":  {"name": "Ambient Display",  "color": "#5DE88A", "status": "WAITING", "latency": 0, "target": 100},
     },
-    "workflow_stage": 0,   # 0-6
-    "stage_name": "Waiting for session...",
+    "workflow_stage":     0,
+    "stage_name":         "Waiting for session...",
     "sessions_completed": 0,
-    "attacks_blocked": 0,
-    "last_attack": None,
-    "audit_lines": [],
-    "active": False,
+    "attacks_blocked":    0,
+    "last_attack":        None,
+    "audit_lines":        [],
 }
 
 STAGE_NAMES = [
@@ -50,168 +45,209 @@ STAGE_NAMES = [
     "Playback Monitoring",
     "Session Teardown",
 ]
+STAGE_KEYS = [
+    "imx_session_init",
+    "imx_device_registration",
+    "imx_content_preparation",
+    "imx_sync_command",
+    "imx_playback_monitor",
+    "imx_session_teardown",
+]
+STATUS_RANK = {
+    "WAITING": 0, "REGISTERED": 1, "CONTENT_READY": 2,
+    "SYNCED": 3, "HEALTHY": 4, "DEGRADED": 4,
+}
 
-#  Parse log lines into events 
-def parse_log_line(line: str):
-    events = []
+
+def find_device(text):
+    t = text.lower()
+    for name, dev_id in DEVICE_NAME_MAP.items():
+        if name in t:
+            return dev_id
+    for dev_id in state["devices"]:
+        if dev_id in t:
+            return dev_id
+    return None
+
+
+def upgrade(dev_id, new_status, latency=None):
+    if dev_id not in state["devices"]:
+        return
+    cur = STATUS_RANK.get(state["devices"][dev_id]["status"], 0)
+    new = STATUS_RANK.get(new_status, 0)
+    if new >= cur:
+        state["devices"][dev_id]["status"] = new_status
+    if latency is not None:
+        state["devices"][dev_id]["latency"] = latency
+
+
+def reset_devices():
+    for d in state["devices"].values():
+        d["status"]  = "WAITING"
+        d["latency"] = 0
+
+
+def any_device_active():
+    return any(d["status"] != "WAITING" for d in state["devices"].values())
+
+
+def parse(line):
     now = datetime.now().strftime("%H:%M:%S")
+    ll  = line.lower()
 
-    if "[SECURITY] === Gate: imx_session_init" in line:
-        state["workflow_stage"] = 1
-        state["stage_name"] = STAGE_NAMES[1]
-        state["active"] = True
-        for d in state["devices"].values():
-            d["status"] = "WAITING"
-        events.append({"type": "stage", "stage": 1, "name": STAGE_NAMES[1]})
+    # ── Pipeline stage detection ──────────────────────────────────────────────
+    for i, key in enumerate(STAGE_KEYS, 1):
+        if f"=== gate: {key}" in ll:
+            # Never reset devices on gate check
+            # Only update stage and name
+            state["workflow_stage"] = i
+            state["stage_name"]     = STAGE_NAMES[i]
+            break
 
-    elif "[SECURITY] === Gate: imx_device_registration" in line:
-        state["workflow_stage"] = 2
-        state["stage_name"] = STAGE_NAMES[2]
-        events.append({"type": "stage", "stage": 2, "name": STAGE_NAMES[2]})
+    # ── New valid session created (reset devices only here) ──────────────────
+    if "[session] created session" in ll:
+        reset_devices()
+        print("[SERVER] New session - devices reset")
 
-    elif "[SECURITY] === Gate: imx_content_preparation" in line:
-        state["workflow_stage"] = 3
-        state["stage_name"] = STAGE_NAMES[3]
-        events.append({"type": "stage", "stage": 3, "name": STAGE_NAMES[3]})
+    # ── Device registered ─────────────────────────────────────────────────────
+    # Log format: [DEVICE] [OK] VR Headset registered
+    if "[device] [ok]" in ll and "registered" in ll:
+        dev_id = find_device(ll)
+        if dev_id:
+            upgrade(dev_id, "REGISTERED")
+            print(f"[SERVER] Registered: {dev_id} -> status={state['devices'][dev_id]['status']}")
 
-    elif "[SECURITY] === Gate: imx_sync_command" in line:
-        state["workflow_stage"] = 4
-        state["stage_name"] = STAGE_NAMES[4]
-        events.append({"type": "stage", "stage": 4, "name": STAGE_NAMES[4]})
+    # ── Content distributed ───────────────────────────────────────────────────
+    # Log format: [CONTENT] Distributed H265_4K_360 (2400 MB) -> vr_headset
+    if "[content] distributed" in ll and "->" in ll:
+        after  = ll.split("->")[-1].strip().split()[0]
+        dev_id = find_device(after) or find_device(ll)
+        if dev_id:
+            upgrade(dev_id, "CONTENT_READY")
+            print(f"[SERVER] Content ready: {dev_id}")
 
-    elif "[SECURITY] === Gate: imx_playback_monitor" in line:
-        state["workflow_stage"] = 5
-        state["stage_name"] = STAGE_NAMES[5]
-        events.append({"type": "stage", "stage": 5, "name": STAGE_NAMES[5]})
+    # ── Sync command ──────────────────────────────────────────────────────────
+    # Log format: [SYNC] PLAY -> vr_headset (target: 20ms, +80ms compensation)
+    if "[sync] play ->" in ll:
+        dev_id = find_device(ll)
+        if dev_id:
+            m   = re.search(r"target:\s*(\d+)ms", line)
+            lat = int(m.group(1)) if m else 0
+            upgrade(dev_id, "SYNCED", lat)
+            print(f"[SERVER] Synced: {dev_id} at {lat}ms")
 
-    elif "[SECURITY] === Gate: imx_session_teardown" in line:
-        state["workflow_stage"] = 6
-        state["stage_name"] = STAGE_NAMES[6]
-        events.append({"type": "stage", "stage": 6, "name": STAGE_NAMES[6]})
+    # ── Playback monitor ──────────────────────────────────────────────────────
+    # Log format: [MONITOR] [OK] vr_headset: latency=21ms drift=1.5ms
+    if "[monitor]" in ll and "latency=" in ll:
+        dev_id = find_device(ll)
+        if dev_id:
+            m = re.search(r"latency=(\d+\.?\d*)ms", line)
+            if m:
+                lat    = float(m.group(1))
+                target = state["devices"][dev_id]["target"]
+                upgrade(dev_id, "HEALTHY" if lat <= target * 1.5 else "DEGRADED", lat)
 
-    elif "[SECURITY] === AUTHORISED:" in line:
-        events.append({"type": "authorised"})
-
-    elif "[DEVICE] [OK]" in line:
-        for dev_id in state["devices"]:
-            if dev_id in line:
-                state["devices"][dev_id]["status"] = "REGISTERED"
-                events.append({"type": "device_registered", "device": dev_id})
-
-    elif "[SYNC] Issued PLAY ->" in line:
-        for dev_id in state["devices"]:
-            if dev_id in line:
-                state["devices"][dev_id]["status"] = "SYNCED"
-                m = re.search(r"latency target: (\d+)ms", line)
-                if m:
-                    state["devices"][dev_id]["latency"] = int(m.group(1))
-                events.append({"type": "device_synced", "device": dev_id})
-
-    elif "[MONITOR]" in line and "latency=" in line:
-        for dev_id in state["devices"]:
-            if dev_id in line:
-                m = re.search(r"latency=(\d+\.?\d*)ms", line)
-                if m:
-                    lat = float(m.group(1))
-                    state["devices"][dev_id]["latency"] = lat
-                    state["devices"][dev_id]["status"] = (
-                        "HEALTHY" if lat <= state["devices"][dev_id]["target"] * 1.5
-                        else "DEGRADED"
-                    )
-                    events.append({"type": "telemetry", "device": dev_id, "latency": lat})
-
-    elif "[WORKER] [OK] imx_session_teardown" in line:
+    # ── Session teardown complete ─────────────────────────────────────────────
+    if "[worker] [ok] imx_session_teardown" in ll:
         state["sessions_completed"] += 1
-        state["workflow_stage"] = 0
-        state["stage_name"] = "Session complete"
-        state["active"] = False
-        for d in state["devices"].values():
-            d["status"] = "WAITING"
-        events.append({"type": "session_complete", "count": state["sessions_completed"]})
+        state["workflow_stage"]      = 0
+        state["stage_name"]          = "Session complete - ready for next"
+        state["last_attack"]         = None
+        # Do NOT reset devices here - keep showing last state
+        # Devices reset when next session_init gate fires
+        print(f"[SERVER] Session complete #{state['sessions_completed']}")
 
-    elif "[BLOCKED]" in line or "TASK REJECTED" in line:
-        reason = line.split("REJECTED -")[-1].strip() if "REJECTED" in line else line.strip()
-        reason = reason.replace("[ERROR]","").replace("[SECURITY]","").strip()
-        state["attacks_blocked"] += 1
-        state["last_attack"] = reason
-        events.append({
-            "type": "attack_blocked",
-            "reason": reason,
-            "count": state["attacks_blocked"],
-        })
+    # ── Attack blocked ────────────────────────────────────────────────────────
+    if "[blocked]" in ll or ("task rejected" in ll and "[error]" in ll):
+        reason = line
+        if "REJECTED -" in line:
+            reason = line.split("REJECTED -")[-1]
+        reason = re.sub(r"\[.*?\]", "", reason).strip()[:120]
+        if reason:
+            state["attacks_blocked"] += 1
+            state["last_attack"]      = reason
+            print(f"[SERVER] Attack blocked: {reason[:60]}")
 
-    elif "[CONTENT] Distributed" in line:
-        m = re.search(r"Distributed (\S+) \((\d+) MB\) -> (\S+)", line)
-        if m:
-            events.append({
-                "type": "content_distributed",
-                "format": m.group(1),
-                "size": m.group(2),
-                "device": m.group(3),
-            })
-            if m.group(3) in state["devices"]:
-                state["devices"][m.group(3)]["status"] = "CONTENT_READY"
-
-    # Always add to audit feed
-    clean = re.sub(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d+ ", "", line).strip()
-    if clean and len(clean) > 5:
+    # ── Audit log line ────────────────────────────────────────────────────────
+    clean = re.sub(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d+\s+", "", line).strip()
+    if clean and len(clean) > 4:
         state["audit_lines"].append({"time": now, "text": clean})
-        if len(state["audit_lines"]) > 60:
-            state["audit_lines"] = state["audit_lines"][-60:]
-        events.append({"type": "log", "time": now, "text": clean})
-
-    return events
+        if len(state["audit_lines"]) > 80:
+            state["audit_lines"] = state["audit_lines"][-80:]
 
 
-#  Watch log file and broadcast events 
-async def broadcast(msg: dict):
-    if clients:
-        data = json.dumps(msg)
-        await asyncio.gather(*[c.send(data) for c in list(clients)], return_exceptions=True)
+async def broadcast():
+    if not clients:
+        return
+    statuses = {k: v["status"] for k,v in state["devices"].items()}
+    if any(s != "WAITING" for s in statuses.values()):
+        print(f"[BROADCAST] {statuses}", flush=True)
+    data = f"data: {json.dumps(state)}\n\n".encode()
+    dead = set()
+    for resp in list(clients):
+        try:
+            await resp.write(data)
+        except Exception:
+            dead.add(resp)
+    clients.difference_update(dead)
+
+
+async def sse_handler(request):
+    response = web.StreamResponse()
+    response.headers["Content-Type"]                = "text/event-stream"
+    response.headers["Cache-Control"]               = "no-cache"
+    response.headers["Connection"]                  = "keep-alive"
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["X-Accel-Buffering"]           = "no"
+    await response.prepare(request)
+    clients.add(response)
+    print(f"[SERVER] Client connected ({len(clients)} total)")
+
+    # Send current state immediately
+    await response.write(f"data: {json.dumps(state)}\n\n".encode())
+
+    try:
+        while True:
+            await asyncio.sleep(15)
+            await response.write(b": ping\n\n")
+    except Exception:
+        pass
+    finally:
+        clients.discard(response)
+        print(f"[SERVER] Client disconnected ({len(clients)} total)")
+
+    return response
 
 
 async def tail_log():
-    """Tail the audit log file and broadcast events."""
     print(f"[SERVER] Watching {LOG_FILE}...")
-
-    # Wait for file to exist
     while not os.path.exists(LOG_FILE):
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.5)
 
     with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
-        f.seek(0, 2)  # seek to end
+        f.seek(0, 2)  # Start from end — only new lines
         while True:
             line = f.readline()
             if line:
-                events = parse_log_line(line.rstrip())
-                for ev in events:
-                    await broadcast(ev)
-                # Also broadcast full state periodically
-                await broadcast({"type": "state", "state": state})
+                parse(line.rstrip())
+                await broadcast()
             else:
-                # Send heartbeat with full state every 2s
-                await broadcast({"type": "state", "state": state})
+                await broadcast()
                 await asyncio.sleep(0.5)
 
 
-#  WebSocket handler 
-async def handler(websocket):
-    clients.add(websocket)
-    print(f"[SERVER] Client connected ({len(clients)} total)")
-    try:
-        # Send current state immediately on connect
-        await websocket.send(json.dumps({"type": "state", "state": state}))
-        await websocket.wait_closed()
-    finally:
-        clients.discard(websocket)
-        print(f"[SERVER] Client disconnected ({len(clients)} total)")
-
-
 async def main():
-    print(f"[SERVER] IMX Dashboard WebSocket server starting on ws://localhost:{WS_PORT}")
-    print(f"[SERVER] Open imx_dashboard.html in your browser")
-    async with websockets.serve(handler, "localhost", WS_PORT):
-        await tail_log()
+    app = web.Application()
+    app.router.add_get("/events", sse_handler)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+    print(f"[SERVER] SSE running at http://localhost:{PORT}/events")
+    print(f"[SERVER] Watching: {LOG_FILE}")
+    await tail_log()
 
 
 if __name__ == "__main__":
