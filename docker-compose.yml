@@ -1,0 +1,16 @@
+services:
+  conductor:
+    image: orkesio/orkes-conductor-community-standalone:latest
+    container_name: conductor
+    ports:
+      - "8080:8080"   # API endpoint (used by worker + register scripts)
+      - "5000:5000"   # Web UI → open http://localhost:5000
+    environment:
+      - SPRING_SECURITY_ENABLED=false      # Disable auth (demo mode)
+      - MANAGEMENT_SECURITY_ENABLED=false  # Disable management auth (demo mode)
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s  # Give Conductor time to boot before health checks begin
