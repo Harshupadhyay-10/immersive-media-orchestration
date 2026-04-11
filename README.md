@@ -72,12 +72,3 @@ Workflow Execution = f(Session + Worker Identity + Authorization Context)
 4. **Authorization Context** — both identity + token must pass before execution
 5. **Audit Trail** — every decision (pass/fail) logged with timestamp
 
----
-
-## Talking Points for Demo
-
-- "Traditional Conductor secures at the API layer — any worker can poll any task"
-- "My extension enforces security *at the execution session level*"
-- "The worker itself is the enforcement point — not the gateway"
-- "This closes gaps: task hijacking, replay attacks, unauthorized polling"
-- "The audit log provides cryptographically traceable execution evidence"
