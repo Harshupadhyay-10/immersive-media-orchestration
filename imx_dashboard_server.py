@@ -4,13 +4,16 @@ Reads execution_audit.log and streams full state to the React dashboard.
 Run: python imx_dashboard_server.py
 """
 
-import asyncio, json, os, re
+import asyncio, json, os, re, subprocess
 from datetime import datetime
 from aiohttp import web
 
 PORT     = 8765
 LOG_FILE = "execution_audit.log"
 clients  = set()
+
+# Track the demo_trigger.py subprocess
+trigger_proc = None
 
 DEVICE_NAME_MAP = {
     "vr headset":           "vr_headset",
@@ -87,6 +90,17 @@ def reset_devices():
         d["latency"] = 0
 
 
+def reset_all_state():
+    """Full state reset — used when START button is clicked."""
+    reset_devices()
+    state["workflow_stage"]     = 0
+    state["stage_name"]         = "Waiting for session..."
+    state["sessions_completed"] = 0
+    state["attacks_blocked"]    = 0
+    state["last_attack"]        = None
+    state["audit_lines"]        = []
+
+
 def any_device_active():
     return any(d["status"] != "WAITING" for d in state["devices"].values())
 
@@ -98,8 +112,6 @@ def parse(line):
     # ── Pipeline stage detection ──────────────────────────────────────────────
     for i, key in enumerate(STAGE_KEYS, 1):
         if f"=== gate: {key}" in ll:
-            # Never reset devices on gate check
-            # Only update stage and name
             state["workflow_stage"] = i
             state["stage_name"]     = STAGE_NAMES[i]
             break
@@ -110,7 +122,6 @@ def parse(line):
         print("[SERVER] New session - devices reset")
 
     # ── Device registered ─────────────────────────────────────────────────────
-    # Log format: [DEVICE] [OK] VR Headset registered
     if "[device] [ok]" in ll and "registered" in ll:
         dev_id = find_device(ll)
         if dev_id:
@@ -118,7 +129,6 @@ def parse(line):
             print(f"[SERVER] Registered: {dev_id} -> status={state['devices'][dev_id]['status']}")
 
     # ── Content distributed ───────────────────────────────────────────────────
-    # Log format: [CONTENT] Distributed H265_4K_360 (2400 MB) -> vr_headset
     if "[content] distributed" in ll and "->" in ll:
         after  = ll.split("->")[-1].strip().split()[0]
         dev_id = find_device(after) or find_device(ll)
@@ -127,7 +137,6 @@ def parse(line):
             print(f"[SERVER] Content ready: {dev_id}")
 
     # ── Sync command ──────────────────────────────────────────────────────────
-    # Log format: [SYNC] PLAY -> vr_headset (target: 20ms, +80ms compensation)
     if "[sync] play ->" in ll:
         dev_id = find_device(ll)
         if dev_id:
@@ -137,7 +146,6 @@ def parse(line):
             print(f"[SERVER] Synced: {dev_id} at {lat}ms")
 
     # ── Playback monitor ──────────────────────────────────────────────────────
-    # Log format: [MONITOR] [OK] vr_headset: latency=21ms drift=1.5ms
     if "[monitor]" in ll and "latency=" in ll:
         dev_id = find_device(ll)
         if dev_id:
@@ -153,8 +161,6 @@ def parse(line):
         state["workflow_stage"]      = 0
         state["stage_name"]          = "Session complete - ready for next"
         state["last_attack"]         = None
-        # Do NOT reset devices here - keep showing last state
-        # Devices reset when next session_init gate fires
         print(f"[SERVER] Session complete #{state['sessions_completed']}")
 
     # ── Attack blocked ────────────────────────────────────────────────────────
@@ -172,8 +178,8 @@ def parse(line):
     clean = re.sub(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d+\s+", "", line).strip()
     if clean and len(clean) > 4:
         state["audit_lines"].append({"time": now, "text": clean})
-        if len(state["audit_lines"]) > 80:
-            state["audit_lines"] = state["audit_lines"][-80:]
+        if len(state["audit_lines"]) > 40:
+            state["audit_lines"] = state["audit_lines"][-40:]
 
 
 async def broadcast():
@@ -203,7 +209,6 @@ async def sse_handler(request):
     clients.add(response)
     print(f"[SERVER] Client connected ({len(clients)} total)")
 
-    # Send current state immediately
     await response.write(f"data: {json.dumps(state)}\n\n".encode())
 
     try:
@@ -219,26 +224,137 @@ async def sse_handler(request):
     return response
 
 
+# ── Demo control endpoints ────────────────────────────────────────────────────
+
+async def run_handler(request):
+    """POST /run  — clear log, reset state, start demo_trigger.py"""
+    global trigger_proc
+
+    # Kill any existing run first
+    if trigger_proc and trigger_proc.returncode is None:
+        try:
+            trigger_proc.terminate()
+        except Exception:
+            pass
+
+    # Reset all dashboard state FIRST
+    reset_all_state()
+
+    # Truncate the log file in place — safe on Windows (no delete needed)
+    # tail_log detects size dropped to 0 and reopens from start
+    if os.path.exists(LOG_FILE):
+        open(LOG_FILE, "w").close()
+    await asyncio.sleep(0.2)
+
+    print("[SERVER] Log cleared + state reset via START button")
+
+    # Start demo_trigger.py
+    trigger_proc = subprocess.Popen(
+        ["python", "demo_trigger.py"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    print(f"[SERVER] demo_trigger.py started (pid={trigger_proc.pid})")
+
+    return web.json_response(
+        {"status": "started", "pid": trigger_proc.pid},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
+async def restart_handler(request):
+    """POST /restart — start demo_trigger.py WITHOUT clearing log"""
+    global trigger_proc
+
+    # Kill any existing run first
+    if trigger_proc and trigger_proc.returncode is None:
+        try:
+            trigger_proc.terminate()
+        except Exception:
+            pass
+
+    trigger_proc = subprocess.Popen(
+        ["python", "demo_trigger.py"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    print(f"[SERVER] demo_trigger.py restarted (pid={trigger_proc.pid})")
+
+    return web.json_response(
+        {"status": "restarted", "pid": trigger_proc.pid},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
+async def stop_handler(request):
+    """POST /stop — kill demo_trigger.py"""
+    global trigger_proc
+
+    if trigger_proc and trigger_proc.returncode is None:
+        trigger_proc.terminate()
+        print("[SERVER] demo_trigger.py stopped")
+        return web.json_response(
+            {"status": "stopped"},
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    return web.json_response(
+        {"status": "not_running"},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
+async def status_handler(request):
+    """GET /demo-status — is demo_trigger running?"""
+    running = trigger_proc is not None and trigger_proc.returncode is None
+    return web.json_response(
+        {"running": running},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
 async def tail_log():
     print(f"[SERVER] Watching {LOG_FILE}...")
-    while not os.path.exists(LOG_FILE):
-        await asyncio.sleep(0.5)
+    while True:
+        # Wait for log file to exist
+        while not os.path.exists(LOG_FILE):
+            await asyncio.sleep(0.3)
 
-    with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
-        f.seek(0, 2)  # Start from end — only new lines
-        while True:
-            line = f.readline()
-            if line:
-                parse(line.rstrip())
-                await broadcast()
-            else:
-                await broadcast()
-                await asyncio.sleep(0.5)
+        print("[SERVER] Log file found — opening")
+        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(0, 2)
+            last_inode = os.stat(LOG_FILE).st_ino if hasattr(os.stat(LOG_FILE), "st_ino") else 0
+            while True:
+                line = f.readline()
+                if line:
+                    parse(line.rstrip())
+                    await broadcast()
+                else:
+                    await broadcast()
+                    await asyncio.sleep(0.3)
+                    # Detect file truncated (cleared by START button on Windows)
+                    try:
+                        current_size = os.path.getsize(LOG_FILE)
+                        current_pos  = f.tell()
+                        if current_size < current_pos or (current_size == 0 and current_pos > 0):
+                            print("[SERVER] Log file truncated — resetting state and seeking to start")
+                            state["audit_lines"] = []
+                            state["workflow_stage"] = 0
+                            state["stage_name"] = "Waiting for session..."
+                            state["last_attack"] = None
+                            f.seek(0)
+                            await broadcast()
+                    except OSError:
+                        pass
 
 
 async def main():
     app = web.Application()
-    app.router.add_get("/events", sse_handler)
+    app.router.add_get("/events",      sse_handler)
+    app.router.add_post("/run",        run_handler)
+    app.router.add_post("/restart",    restart_handler)
+    app.router.add_post("/stop",       stop_handler)
+    app.router.add_get("/demo-status", status_handler)
 
     runner = web.AppRunner(app)
     await runner.setup()
