@@ -24,6 +24,16 @@ docker compose up
 
 ---
 
+### Secrets (every terminal)
+The worker and the demo trigger read their signing secrets from the environment and refuse to start without them (at least 32 bytes each):
+```bash
+export IMX_JWT_SECRET=$(python -c "import secrets; print(secrets.token_hex(32))")
+export IMX_WORKER_SECRET=$(python -c "import secrets; print(secrets.token_hex(32))")
+```
+Use the same two values in every terminal below.
+
+---
+
 ### Terminal 2 — Register definitions
 ```bash
 pip install requests
@@ -78,7 +88,7 @@ Workflow Execution = f(Session + Worker Identity + Authorization Context)
 
 ## Testing
 
-61 pytest tests cover the worker's security gate without needing Conductor or Docker: the 5 demo attacks and their variants, stage ordering, device tokens, and full sessions through `process_task()`. They run in GitHub Actions on every push. The suite found 3 bugs, each documented with a strict `xfail` test. See [tests/README.md](tests/README.md).
+70 pytest tests cover the worker's security gate without needing Conductor or Docker: the 5 demo attacks and their variants, stage ordering, device tokens, and full sessions through `process_task()`. They run in GitHub Actions on every push. The suite found 3 security bugs (a token that skipped session binding, tokens that never expired, and a short hardcoded secret), logged as GitHub Issues and fixed. See [tests/README.md](tests/README.md).
 
 ```bash
 pip install -r requirements-dev.txt && python -m pytest

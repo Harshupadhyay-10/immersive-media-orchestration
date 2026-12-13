@@ -12,9 +12,14 @@ from datetime import datetime, timedelta, timezone
 
 import jwt
 import pytest
+import secrets
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+
+# Secrets come from the environment (imx_config.py). Use random 32-byte ones.
+os.environ.setdefault("IMX_JWT_SECRET", secrets.token_hex(32))
+os.environ.setdefault("IMX_WORKER_SECRET", secrets.token_hex(32))
 
 # worker.py opens execution_audit.log in the current directory at import time.
 # Import it from a scratch directory so a test run never writes into the repo.

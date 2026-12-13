@@ -30,15 +30,17 @@ import uuid
 import threading
 import sqlite3
 import jwt
+from imx_config import JWT_SECRET, WORKER_SECRET
 from datetime import datetime, timezone, timedelta
  
 # ── Config ─────────────────────────────────────────────────────────────────────
 BASE_URL      = "http://localhost:8080/api"
-JWT_SECRET    = "imx-jwt-secret-2025"
-WORKER_SECRET = "msc-demo-secret-2024"
 WORKER_ID     = "secure-worker-001"
 POLL_INTERVAL = 2
 JWT_ALGORITHM = "HS256"
+# Every token must carry these claims. PyJWT only checks exp when it is present,
+# so without this list a token with no exp would never expire.
+REQUIRED_CLAIMS = ["exp", "iat", "jti", "session_id", "stage", "worker_id"]
  
 TASK_TYPES = [
     "imx_session_init",
@@ -211,7 +213,10 @@ def verify_jwt(token: str, expected_stage: str, workflow_id: str) -> tuple:
  
     # 1. Decode — verifies signature + expiry automatically
     try:
-        claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM],
+                            options={"require": REQUIRED_CLAIMS})
+    except jwt.MissingRequiredClaimError as e:
+        return False, f"JWT missing required claim: {e.claim}", {}
     except jwt.ExpiredSignatureError:
         return False, "JWT token has expired", {}
     except jwt.InvalidSignatureError:
@@ -233,8 +238,10 @@ def verify_jwt(token: str, expected_stage: str, workflow_id: str) -> tuple:
  
     # 3. Session ID must match workflow
     token_session = claims.get("session_id", "")
+    if not token_session:
+        return False, "JWT session_id claim is empty", {}
     wf_session    = session_store.get(workflow_id, {}).get("session_id", workflow_id)
-    if token_session and token_session != wf_session:
+    if token_session != wf_session:
         # For session_init the session hasn't been created yet — skip session check
         if expected_stage != "imx_session_init":
             return False, f"Session ID mismatch: token={token_session[:8]} workflow={wf_session[:8]}", {}
