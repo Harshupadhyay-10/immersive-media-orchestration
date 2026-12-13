@@ -16,10 +16,10 @@ import requests
 import uuid
 import time
 import jwt
+from imx_config import JWT_SECRET
 from datetime import datetime, timezone, timedelta
  
 BASE_URL      = "http://localhost:8080/api"
-JWT_SECRET    = "imx-jwt-secret-2025"
 WORKER_ID     = "secure-worker-001"
 JWT_ALGORITHM = "HS256"
 TOKEN_TTL_SEC = 120

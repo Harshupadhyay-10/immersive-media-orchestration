@@ -1,6 +1,6 @@
 # Security tests
 
-pytest suite for the security gate in `worker.py`. It imports the worker and calls its checks and task handlers directly. Conductor is never contacted: the call that reports a task result back to Conductor is replaced with a recorder, so the suite needs no Docker and runs in under a second. It runs on every push and pull request in [GitHub Actions](../.github/workflows/tests.yml).
+pytest suite for the security gate in `worker.py`. It imports the worker and calls its checks and task handlers directly. Conductor is never contacted: the call that reports a task result back to Conductor is replaced with a recorder, so the suite needs no Docker and runs in under a second. `conftest.py` sets random 32-byte secrets. It runs on every push and pull request in [GitHub Actions](../.github/workflows/tests.yml).
 
 ## Run it
 
@@ -24,10 +24,10 @@ The suite was checked against deliberately broken code: disabling the replay che
 
 ## Bugs found
 
-Each bug has a test marked `xfail(strict=True)`. It passes while the bug exists. Once the bug is fixed the test reports XPASS and the run fails, which is the reminder to remove the marker so the test becomes a normal regression guard.
+The suite found 3 bugs. All are **fixed** (#5), and their tests now run as ordinary regression tests.
 
-| ID | Severity | Bug | Test |
-| -- | -------- | --- | ---- |
-| BUG-01 | High | A token with no `session_id` claim skips session binding, so a valid token for one session can be crafted to pass the check for any other session | `test_token_without_session_id_is_rejected_after_init` |
-| BUG-02 | Medium | A token with no `exp` claim is accepted and never expires; PyJWT only checks `exp` when it is present | `test_token_without_expiry_is_rejected` |
-| BUG-03 | Medium | The HS256 secret is 19 bytes (RFC 7518 asks for at least 32) and is hardcoded in `worker.py` rather than read from the environment | `test_jwt_secret_meets_hs256_minimum_length` |
+| ID | Severity | Bug | Fix | Test |
+| -- | -------- | --- | --- | ---- |
+| [BUG-01](https://github.com/Harshupadhyay-10/immersive-media-orchestration/issues/2) | High | A token with no `session_id` claim skipped session binding | `session_id` is a required claim, an empty value is rejected, and the session is always compared | `test_token_without_session_id_is_rejected_after_init` |
+| [BUG-02](https://github.com/Harshupadhyay-10/immersive-media-orchestration/issues/3) | Medium | A token with no `exp` claim never expired (PyJWT only checks `exp` when present) | `jwt.decode()` requires `exp`, `iat`, `jti`, `session_id`, `stage` and `worker_id` | `test_token_without_expiry_is_rejected` |
+| [BUG-03](https://github.com/Harshupadhyay-10/immersive-media-orchestration/issues/4) | Medium | The HS256 secret was 19 bytes and hardcoded in `worker.py` and `demo_trigger.py` | Secrets come from `IMX_JWT_SECRET` / `IMX_WORKER_SECRET` (`imx_config.py`), which refuses missing or shorter-than-32-byte values | `test_jwt_secret_meets_hs256_minimum_length`, `test_no_secrets_are_hardcoded` |

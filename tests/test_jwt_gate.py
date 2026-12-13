@@ -47,7 +47,7 @@ def test_tampered_payload_is_rejected():
 
 
 def test_token_signed_with_another_secret_is_rejected():
-    ok, reason, _ = gate(make_token(INIT, secret="not-the-real-secret"))
+    ok, reason, _ = gate(make_token(INIT, secret="an-attacker-key-that-is-at-least-32-bytes"))
     assert not ok
     assert "signature" in reason.lower()
 
@@ -135,24 +135,53 @@ def test_empty_token_is_rejected():
     assert "No JWT" in reason
 
 
-# --- known bugs (documented, not fixed) -------------------------------------
-# strict xfail: these pass while the bug exists. When the bug is fixed the test
-# starts "failing" (XPASS), which is the reminder to remove the marker.
+# --- regression tests for bugs found by this suite --------------------------
 
-@pytest.mark.xfail(strict=True, reason="BUG-01: a token with no session_id claim skips session binding")
 def test_token_without_session_id_is_rejected_after_init():
+    """BUG-01 (#2): a token with no session_id claim used to skip session binding."""
     start_session("wf-1")
     token = make_token("imx_device_registration", drop=["session_id"])
-    ok, _, _ = gate(token, stage="imx_device_registration")
+    ok, reason, _ = gate(token, stage="imx_device_registration")
     assert not ok
+    assert "session_id" in reason
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-02: a token with no exp claim never expires")
+def test_token_with_empty_session_id_is_rejected():
+    ok, reason, _ = gate(make_token(INIT, session_id=""))
+    assert not ok
+    assert "session_id" in reason
+
+
 def test_token_without_expiry_is_rejected():
-    ok, _, _ = gate(make_token(INIT, drop=["exp"]))
+    """BUG-02 (#3): a token with no exp claim used to be accepted forever."""
+    ok, reason, _ = gate(make_token(INIT, drop=["exp"]))
     assert not ok
+    assert "exp" in reason
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-03: JWT secret is 19 bytes, below the 32 bytes RFC 7518 asks for HS256, and is hardcoded in worker.py")
+@pytest.mark.parametrize("claim", ["iat", "stage", "worker_id"])
+def test_token_missing_any_required_claim_is_rejected(claim):
+    ok, reason, _ = gate(make_token(INIT, drop=[claim]))
+    assert not ok
+    assert claim in reason
+
+
 def test_jwt_secret_meets_hs256_minimum_length():
+    """BUG-03 (#4): the secret was 19 bytes and hardcoded in worker.py."""
     assert len(worker.JWT_SECRET.encode()) >= 32
+
+
+@pytest.mark.parametrize("value", ["", "too-short", "x" * 31])
+def test_config_refuses_missing_or_short_secrets(monkeypatch, value):
+    import imx_config
+    monkeypatch.setenv("IMX_JWT_SECRET", value)
+    with pytest.raises(RuntimeError, match="IMX_JWT_SECRET"):
+        imx_config.load_secret("IMX_JWT_SECRET")
+
+
+@pytest.mark.parametrize("path", ["worker.py", "demo_trigger.py"])
+def test_no_secrets_are_hardcoded(path):
+    import os
+    source = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), path)).read()
+    assert "imx-jwt-secret-2025" not in source
+    assert "msc-demo-secret-2024" not in source
