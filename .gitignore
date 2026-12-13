@@ -6,4 +6,4 @@ execution_audit.log
 node_modules/
 dist/
 .vscode/
-Thumbs.db
+Thumbs.db.venv/

@@ -1,5 +1,7 @@
 # Secure Session Workflow — Demo Runbook
 
+[![Security tests](https://github.com/Harshupadhyay-10/immersive-media-orchestration/actions/workflows/tests.yml/badge.svg)](https://github.com/Harshupadhyay-10/immersive-media-orchestration/actions/workflows/tests.yml)
+
 ## Files
 | File | Purpose |
 |---|---|
@@ -72,3 +74,12 @@ Workflow Execution = f(Session + Worker Identity + Authorization Context)
 4. **Authorization Context** — both identity + token must pass before execution
 5. **Audit Trail** — every decision (pass/fail) logged with timestamp
 
+---
+
+## Testing
+
+61 pytest tests cover the worker's security gate without needing Conductor or Docker: the 5 demo attacks and their variants, stage ordering, device tokens, and full sessions through `process_task()`. They run in GitHub Actions on every push. The suite found 3 bugs, each documented with a strict `xfail` test. See [tests/README.md](tests/README.md).
+
+```bash
+pip install -r requirements-dev.txt && python -m pytest
+```
